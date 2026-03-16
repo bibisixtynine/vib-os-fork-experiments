@@ -169,28 +169,18 @@ int vfs_read_compat(vfs_node_t *node, char *buf, size_t size, size_t offset) {
 
   /* Check if this is a RAMFS node */
   if (node->internal && node->size > 0) {
-    /* It's a RAMFS inode */
-    struct ramfs_inode {
-      unsigned long ino;
-      unsigned int mode;
-      unsigned int uid;
-      unsigned int gid;
-      size_t size;
-      unsigned char *data;
-      size_t data_capacity;
-      /* ... other fields we don't need */
-    };
-    struct ramfs_inode *rnode = (struct ramfs_inode *)node->internal;
+    /* node->internal is already the pointer to the data buffer 
+     * (set in vfs_lookup calling ramfs_lookup_path_info) */
+    unsigned char *data = (unsigned char *)node->internal;
+    size_t avail = node->size > offset ? node->size - offset : 0;
+    size_t to_read = size < avail ? size : avail;
 
-    if (rnode->data) {
-      size_t avail = rnode->size > offset ? rnode->size - offset : 0;
-      size_t to_read = size < avail ? size : avail;
-
+    if (to_read > 0) {
       for (size_t i = 0; i < to_read; i++) {
-        buf[i] = rnode->data[offset + i];
+        buf[i] = data[offset + i];
       }
-      return (int)to_read;
     }
+    return (int)to_read;
   }
 
   /* No data for other files */

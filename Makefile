@@ -19,7 +19,7 @@ LIBC_DIR := $(ROOT_DIR)/libc
 USERSPACE_DIR := $(ROOT_DIR)/userspace
 RUNTIMES_DIR := $(ROOT_DIR)/runtimes
 IMAGE_DIR := $(ROOT_DIR)/image
-SYSROOT := $(BUILD_DIR)/sysroot
+SYSROOT := $(ROOT_DIR)/sysroot
 
 # Detect OS
 UNAME_S := $(shell uname -s)
@@ -152,7 +152,12 @@ DRIVER_OBJECTS := $(patsubst $(DRIVERS_DIR)/%.c,$(BUILD_DIR)/drivers/%.o,$(DRIVE
 ALL_KERNEL_OBJECTS := $(KERNEL_OBJECTS) $(DRIVER_OBJECTS)
 KERNEL_BINARY := $(BUILD_DIR)/kernel/unixos.elf
 
-kernel: $(BUILD_DIR) $(ALL_KERNEL_OBJECTS) $(KERNEL_BINARY)
+# Rule to regenerate embedded apps
+kernel_apps: userspace
+	@echo "[EMBED] Updating embedded applications..."
+	@python3 scripts/embed_apps.py $(BUILD_DIR) $(KERNEL_DIR)
+
+kernel: $(BUILD_DIR) kernel_apps $(ALL_KERNEL_OBJECTS) $(KERNEL_BINARY)
 	@echo "[KERNEL] Build complete: $(KERNEL_BINARY)"
 
 $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c
@@ -201,7 +206,7 @@ $(BUILD_DIR)/drivers/%.o: $(DRIVERS_DIR)/%.c
 libc: $(BUILD_DIR)
 	@echo "[LIBC] Building musl libc..."
 	@if [ -f $(LIBC_DIR)/Makefile ]; then \
-		$(MAKE) -C $(LIBC_DIR) DESTDIR=$(SYSROOT) install; \
+		$(MAKE) -C $(LIBC_DIR) CC="$(CC)" AR="$(AR)" RANLIB="$(LLVM_PATH)/llvm-ranlib" DESTDIR=$(SYSROOT) install; \
 	else \
 		echo "[LIBC] Source not yet configured"; \
 	fi
@@ -213,7 +218,7 @@ libc: $(BUILD_DIR)
 userspace: $(BUILD_DIR) libc
 	@echo "[USERSPACE] Building userspace programs..."
 	@if [ -f $(USERSPACE_DIR)/Makefile ]; then \
-		$(MAKE) -C $(USERSPACE_DIR) SYSROOT=$(SYSROOT); \
+		$(MAKE) -C $(USERSPACE_DIR) CC="$(CC)" LD="$(LD)" SYSROOT=$(SYSROOT); \
 	else \
 		echo "[USERSPACE] Source not yet configured"; \
 	fi
@@ -225,7 +230,7 @@ userspace: $(BUILD_DIR) libc
 runtimes: $(BUILD_DIR) libc
 	@echo "[RUNTIMES] Building Python and Node.js..."
 	@if [ -f $(RUNTIMES_DIR)/Makefile ]; then \
-		$(MAKE) -C $(RUNTIMES_DIR) SYSROOT=$(SYSROOT); \
+		$(MAKE) -C $(RUNTIMES_DIR) CC="$(CC)" LD="$(LD)" SYSROOT=$(SYSROOT); \
 	else \
 		echo "[RUNTIMES] Source not yet configured"; \
 	fi
@@ -291,6 +296,7 @@ run-gui: kernel
 	@qemu-system-aarch64 -M virt,gic-version=3 \
 		-cpu max -m 512M \
 		-global virtio-mmio.force-legacy=false \
+		-display cocoa,zoom-to-fit=off \
 		-device ramfb \
 		-device virtio-keyboard-device \
 		-device virtio-tablet-device \

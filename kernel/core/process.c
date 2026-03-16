@@ -228,6 +228,7 @@ int process_create(const char *path, int argc, char **argv) {
 
   // Load the ELF at this address
   elf_load_info_t info;
+  printf("[PROC] Loading %s at 0x%llx (size %zu)\n", path, (unsigned long long)load_addr, size);
   if (elf_load_at(data, size, load_addr, &info) != 0) {
     printf("[PROC] Failed to load ELF: %s\n", path);
     free(data);
@@ -241,7 +242,7 @@ int process_create(const char *path, int argc, char **argv) {
 
   // Set up process structure
   process_t *proc = &proc_table[slot];
-  proc->pid = next_pid++;
+  // NOTE: pid was already assigned above at slot reservation (next_pid++), don't reassign
   strncpy(proc->name, path, PROCESS_NAME_MAX - 1);
   proc->name[PROCESS_NAME_MAX - 1] = '\0';
   proc->state = PROC_STATE_READY;
@@ -265,54 +266,95 @@ int process_create(const char *path, int argc, char **argv) {
   uint64_t stack_top =
       ((uint64_t)proc->stack_base + proc->stack_size) & ~0xFULL;
 
+  // Build Linux ABI initial stack frame for musl libc.
+  // musl _start does: mov x0, sp  then reads [x0+0]=argc, [x0+8..]=argv[]
+  // Layout (growing downward, sp points to argc):
+  //   sp+0:   argc (uint64_t = 1)
+  //   sp+8:   argv[0] ptr -> program name string stored above
+  //   sp+16:  NULL (end of argv)
+  //   sp+24:  NULL (end of envp - no env vars)
+  //   sp+32:  AT_NULL=0  (auxv type)
+  //   sp+40:  0          (auxv value)
+  //
+  // We store the program name string just above this frame.
+  // Build from top of stack downward.
+  uint64_t sp = stack_top;
+
+  // Store program name string at top (in descending order, string first)
+  const char *pname = path;
+  size_t pname_len = 0;
+  while (pname[pname_len]) pname_len++;
+  pname_len++; // include NUL
+  // Align pname_len to 8
+  size_t pname_aligned = (pname_len + 7) & ~7ULL;
+  sp -= pname_aligned;
+  uint64_t pname_addr = sp;
+  char *pname_dst = (char *)sp;
+  for (size_t i = 0; i < pname_len; i++)
+    pname_dst[i] = pname[i];
+
+  // Align sp to 16 before building the argc/argv frame
+  sp &= ~0xFULL;
+
+  // auxv: AT_NULL (type=0, val=0)
+  sp -= 8; *(uint64_t *)sp = 0;  // auxv value
+  sp -= 8; *(uint64_t *)sp = 0;  // auxv type = AT_NULL
+
+  // envp: NULL terminator only (no environment variables)
+  sp -= 8; *(uint64_t *)sp = 0;
+
+  // argv: NULL terminator
+  sp -= 8; *(uint64_t *)sp = 0;
+  // argv[0] = pointer to program name
+  sp -= 8; *(uint64_t *)sp = pname_addr;
+
+  // argc = 1
+  sp -= 8; *(uint64_t *)sp = 1;
+
+  // sp now points to the Linux ABI initial stack frame
+  uint64_t user_sp = sp;
+
+  printf("[PROC] User stack frame at 0x%llx (stack_top=0x%llx)\n",
+         (unsigned long long)user_sp, (unsigned long long)stack_top);
+
   // Set up initial context for preemptive scheduling
   // pc = entry wrapper, parameters in callee-saved registers x19-x22
   memset(&proc->context, 0, sizeof(cpu_context_t));
-  arch_context_set_sp(&proc->context, stack_top);
+  arch_context_set_sp(&proc->context, stack_top); // kernel stack for wrapper
   arch_context_set_pc(&proc->context,
                       (uint64_t)process_entry_wrapper); // Start here
 
 #ifdef ARCH_ARM64
   arch_context_set_flags(&proc->context,
                          0x3c5); // EL1h, DAIF masked (IRQs disabled initially)
-  // Pass arguments via callee-saved registers
-  proc->context.x[19] = proc->entry;          // x19 = entry point
-  proc->context.x[20] = (uint64_t)kapi_get(); // x20 = kapi pointer
-  proc->context.x[21] = (uint64_t)argc;       // x21 = argc
-  proc->context.x[22] = (uint64_t)argv;       // x22 = argv
+  // Pass arguments via callee-saved registers to process_entry_wrapper
+  proc->context.x[19] = proc->entry;  // x19 = ELF entry point (_start)
+  proc->context.x[20] = user_sp;      // x20 = user SP (Linux ABI initial frame)
+  // x21, x22 unused now (no kapi for musl processes)
 #elif defined(ARCH_X86_64)
   arch_context_set_flags(&proc->context, 0x202); // IF (interrupts enabled)
-  // Pass arguments via callee-saved registers (similar to ARM64)
-  proc->context.r12 = proc->entry;          // r12 = entry point
-  proc->context.r13 = (uint64_t)kapi_get(); // r13 = kapi pointer
-  proc->context.r14 = (uint64_t)argc;       // r14 = argc
-  proc->context.r15 = (uint64_t)argv;       // r15 = argv
+  proc->context.r12 = proc->entry; // r12 = entry point
+  proc->context.r13 = user_sp;     // r13 = user SP (Linux ABI initial frame)
 #elif defined(ARCH_X86)
   arch_context_set_flags(&proc->context, 0x202); // IF (interrupts enabled)
-  proc->context.cs = 0x08;                       // Kernel code
-  proc->context.ds = 0x10;                       // Kernel data
+  proc->context.cs = 0x08;
+  proc->context.ds = 0x10;
   proc->context.es = 0x10;
   proc->context.fs = 0x10;
   proc->context.gs = 0x10;
   proc->context.ss = 0x10;
 
-  // Pass arguments via preserved registers (ebx, esi, edi, ebp)
   proc->context.ebx = (uint32_t)proc->entry; // Entry point
-  proc->context.esi = (uint32_t)kapi_get();  // Arg1: kapi
-  proc->context.edi = (uint32_t)argc;        // Arg2: argc
-  proc->context.ebp = (uint32_t)argv;        // Arg3: argv
+  proc->context.esi = (uint32_t)user_sp;     // User SP (Linux ABI frame)
 
-  // Start at our ASM wrapper
   extern void x86_process_entry(void);
   arch_context_set_pc(&proc->context, (uint64_t)x86_process_entry);
 #endif
 
-  // printf("[PROC] Created process '%s' pid=%d at 0x%llx-0x%llx (slot %d)\n",
-  //        proc->name, proc->pid, (unsigned long long)proc->load_base,
-  //        (unsigned long long)(proc->load_base + proc->load_size), slot);
-  // printf("[PROC] Stack at 0x%llx-0x%llx\n",
-  //        (unsigned long long)proc->stack_base, (unsigned long
-  //        long)proc->stack_base + proc->stack_size);
+  printf("[PROC] Created process '%s' pid=%d entry=0x%llx usp=0x%llx\n",
+         path, proc->pid,
+         (unsigned long long)proc->entry,
+         (unsigned long long)user_sp);
 
   return proc->pid;
 }
@@ -327,17 +369,36 @@ uint32_t get_current_stack_top(void) {
 // Entry wrapper - called when a new process is switched to for the first time
 // Architecture-specific implementation
 #ifdef ARCH_ARM64
-// Parameters passed in callee-saved registers x19-x22 (preserved across context
-// switch) x19 = entry, x20 = kapi, x21 = argc, x22 = argv
+// Parameters passed in callee-saved registers (preserved across context switch):
+//   x19 = ELF entry point (_start)
+//   x20 = user SP pointing to Linux ABI initial stack frame
+// musl _start expects sp = Linux ABI frame; x0 = sp.
+// We save the kernel SP in x23 so that process_exit can restore it if needed.
+// CRITICAL: must enable IRQs (daifclr #2) before entering _start, otherwise
+// the process runs with IRQs disabled forever (PSTATE.I=1 from the initial
+// context 0x3c5) and the timer can never preempt it.
 static void __attribute__((naked)) process_entry_wrapper(void) {
-  asm volatile("mov x0, x20\n"     // x0 = kapi
-               "mov x1, x21\n"     // x1 = argc
-               "mov x2, x22\n"     // x2 = argv
-               "blr x19\n"         // Call entry(kapi, argc, argv)
-               "bl process_exit\n" // Exit with return value
-               "1: b 1b\n"         // Should never reach here
-               ::
-                   : "memory");
+  asm volatile(
+      // Save kernel sp in x23 (callee-saved, preserved across context switch)
+      "mov x23, sp\n"
+      // Switch to the user Linux ABI stack (built in process_create)
+      "mov sp, x20\n"
+      "mov x0, x20\n"  // x0 = sp (Linux ABI frame: argc, argv[], NULL, envp[], auxv)
+      "mov x1, xzr\n"  // x1 = 0 (no dynamic linker info for static PIE)
+      "mov x29, xzr\n" // fp = 0 (bottom of call stack)
+      "mov x30, xzr\n" // lr = 0 (no return from _start normally)
+      // Enable IRQs so the timer can preempt this process and run the kernel
+      // event loop. Without this, PSTATE.I=1 (from 0x3c5) keeps IRQs masked.
+      "msr daifclr, #2\n"
+      "blr x19\n"       // Call _start — normally never returns
+      // If _start returns (error), restore kernel sp and exit
+      "msr daifset, #2\n" // Mask IRQs again before touching kernel stack
+      "mov sp, x23\n"
+      "mov x0, #1\n"
+      "bl process_exit\n"
+      "1: b 1b\n"
+      ::
+          : "memory");
 }
 #elif defined(ARCH_X86_64)
 // Parameters passed in callee-saved registers r12-r15
@@ -592,45 +653,45 @@ void process_schedule_from_irq(void) {
   // Check how many processes are ready to run
   int ready_count = process_count_ready();
 
-  // If kernel is running (current_pid == -1), we should switch to ANY ready
-  // process If a process is running, we only switch if there's another ready
-  // process
-  if (current_pid >= 0 && ready_count <= 1) {
-    return; // Only one process, no point switching
-  }
-  if (current_pid < 0 && ready_count == 0) {
-    return; // Kernel running, no processes to switch to
+  // Always alternate between kernel and user processes.
+  // Even when only one user process exists, we must switch back to the kernel
+  // every other tick so the GUI event loop (input_poll, gui_compose, etc.)
+  // gets CPU time. Without this, the kernel event loop is starved forever.
+  if (current_pid >= 0) {
+    // A process is currently running. Always switch back to kernel first
+    // (set current_process = NULL). The kernel IRQ path will either return
+    // to the kernel event loop, or immediately switch to a ready process.
+    if (proc_table[current_pid].state == PROC_STATE_RUNNING) {
+      proc_table[current_pid].state = PROC_STATE_READY;
+    }
+    current_pid = -1;
+    current_process = NULL;
+    arch_dsb();
+    return;
   }
 
-  // Find next runnable process (round-robin)
-  int old_slot = current_pid;
-  int start = (old_slot >= 0) ? old_slot + 1 : 0;
+  // Kernel is running (current_pid == -1). Switch to a ready process if any.
+  if (ready_count == 0) {
+    return; // No processes to run, kernel keeps going
+  }
 
+  // Find next runnable process (round-robin from slot 0)
   for (int i = 0; i < MAX_PROCESSES; i++) {
-    int idx = (start + i) % MAX_PROCESSES;
-    if (proc_table[idx].state == PROC_STATE_READY) {
-      // Found a different process to switch to
-      if (idx != old_slot) {
-        // Safety check: verify process has valid context
-        process_t *new_proc = &proc_table[idx];
-        if (arch_context_get_sp(&new_proc->context) == 0 ||
-            arch_context_get_pc(&new_proc->context) == 0) {
-          continue; // Skip invalid process
-        }
-
-        // Mark old process as ready (it was running)
-        if (old_slot >= 0 && proc_table[old_slot].state == PROC_STATE_RUNNING) {
-          proc_table[old_slot].state = PROC_STATE_READY;
-        }
-
-        // Switch to new process
-        proc_table[idx].state = PROC_STATE_RUNNING;
-        current_pid = idx;
-        current_process = new_proc;
-
-        // Memory barrier to ensure current_process is visible to IRQ handler
-        arch_dsb();
+    if (proc_table[i].state == PROC_STATE_READY) {
+      process_t *new_proc = &proc_table[i];
+      // Safety check: verify process has valid context
+      if (arch_context_get_sp(&new_proc->context) == 0 ||
+          arch_context_get_pc(&new_proc->context) == 0) {
+        continue; // Skip invalid process
       }
+
+      // Switch to this process
+      proc_table[i].state = PROC_STATE_RUNNING;
+      current_pid = i;
+      current_process = new_proc;
+
+      // Memory barrier to ensure current_process is visible to IRQ handler
+      arch_dsb();
       return;
     }
   }

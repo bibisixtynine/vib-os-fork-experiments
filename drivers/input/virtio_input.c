@@ -295,6 +295,7 @@ void mouse_poll(void) {
 
   mmio_barrier();
   uint16_t current_used = used->idx;
+  int processed = 0;
 
   while (last_used_idx != current_used) {
     uint16_t idx = last_used_idx % QUEUE_SIZE;
@@ -330,12 +331,15 @@ void mouse_poll(void) {
     avail->idx++;
 
     last_used_idx++;
+    processed++;
   }
 
-  /* Notify device */
-  mmio_write32(mouse_base + VIRTIO_MMIO_QUEUE_NOTIFY / 4, 0);
-  mmio_write32(mouse_base + VIRTIO_MMIO_INTERRUPT_ACK / 4,
-               mmio_read32(mouse_base + VIRTIO_MMIO_INTERRUPT_STATUS / 4));
+  /* Only notify device and ack interrupts if we consumed events */
+  if (processed > 0) {
+    mmio_write32(mouse_base + VIRTIO_MMIO_QUEUE_NOTIFY / 4, 0);
+    mmio_write32(mouse_base + VIRTIO_MMIO_INTERRUPT_ACK / 4,
+                 mmio_read32(mouse_base + VIRTIO_MMIO_INTERRUPT_STATUS / 4));
+  }
 }
 
 /* ===================================================================== */

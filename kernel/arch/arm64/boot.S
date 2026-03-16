@@ -217,17 +217,22 @@ sync_exception_handler:
     stp     x28, x29, [sp, #224]
     mrs     x0, elr_el1
     mrs     x1, spsr_el1
-    stp     x30, x0, [sp, #240]
-    str     x1, [sp, #256]
+    str     x30, [sp, #240]
+    mov     x2, sp
+    add     x2, x2, #272
+    str     x2, [sp, #248]       /* sp */
+    str     x0, [sp, #256]       /* pc */
+    str     x1, [sp, #264]       /* pstate */
     
     /* Call C handler */
     mov     x0, sp
     bl      handle_sync_exception
     
     /* Restore registers */
-    ldp     x30, x0, [sp, #240]
+    ldr     x30, [sp, #240]
+    ldr     x0, [sp, #256]       /* pc */
     msr     elr_el1, x0
-    ldr     x0, [sp, #256]
+    ldr     x0, [sp, #264]       /* pstate */
     msr     spsr_el1, x0
     ldp     x0, x1, [sp, #0]
     ldp     x2, x3, [sp, #16]
@@ -267,8 +272,11 @@ sync_exception_lower:
     stp     x28, x29, [sp, #224]
     mrs     x0, elr_el1
     mrs     x1, spsr_el1
-    stp     x30, x0, [sp, #240]
-    str     x1, [sp, #256]
+    str     x30, [sp, #240]
+    mrs     x2, sp_el0           /* SP from lower EL */
+    str     x2, [sp, #248]       /* sp */
+    str     x0, [sp, #256]       /* pc */
+    str     x1, [sp, #264]       /* pstate */
     
     /* Call syscall handler - x8 contains syscall number */
     mov     x0, sp
@@ -278,9 +286,10 @@ sync_exception_lower:
     str     x0, [sp, #0]
     
     /* Restore registers */
-    ldp     x30, x0, [sp, #240]
+    ldr     x30, [sp, #240]
+    ldr     x0, [sp, #256]       /* pc */
     msr     elr_el1, x0
-    ldr     x0, [sp, #256]
+    ldr     x0, [sp, #264]       /* pstate */
     msr     spsr_el1, x0
     ldp     x0, x1, [sp, #0]
     ldp     x2, x3, [sp, #16]
@@ -338,8 +347,12 @@ irq_handler:
     stp     x28, x29, [sp, #224]
     mrs     x0, elr_el1
     mrs     x1, spsr_el1
-    stp     x30, x0, [sp, #240]
-    str     x1, [sp, #256]
+    str     x30, [sp, #240]
+    mov     x2, sp
+    add     x2, x2, #272
+    str     x2, [sp, #248]       /* sp */
+    str     x0, [sp, #256]       /* pc */
+    str     x1, [sp, #264]       /* pstate */
     
     mov     x0, sp
     bl      handle_irq
@@ -388,14 +401,14 @@ irq_handler:
     stp     x3, x4, [x1, #0xe0]
     ldr     x3, [x2, #240]
     str     x3, [x1, #0xf0]
-    ldp     x3, x4, [x2, #240]
-    ldr     x4, [x2, #256]
-    str     x3, [x1, #0x100]  /* pc from elr_el1 */
-    str     x4, [x1, #0x108]  /* pstate from spsr_el1 */
-    
-    /* Save sp */
-    add     x3, sp, #272
-    str     x3, [x1, #0xf8]
+    ldr     x3, [x2, #240]      /* x30 */
+    str     x3, [x1, #0xf0]
+    ldr     x4, [x2, #256]      /* pc (elr_el1) */
+    str     x4, [x1, #0x100]
+    ldr     x3, [x2, #264]      /* pstate (spsr_el1) */
+    str     x3, [x1, #0x108]
+    ldr     x4, [x2, #248]      /* sp */
+    str     x4, [x1, #0xf8]
     
     /* Switch to process: get context pointer */
     add     x0, x0, #CONTEXT_OFFSET
@@ -403,9 +416,10 @@ irq_handler:
     b       .Lrestore_process
 
 .Lkernel_return:
-    ldp     x30, x0, [sp, #240]
+    ldr     x30, [sp, #240]
+    ldr     x0, [sp, #256]       /* pc */
     msr     elr_el1, x0
-    ldr     x0, [sp, #256]
+    ldr     x0, [sp, #264]       /* pstate */
     msr     spsr_el1, x0
     ldp     x0, x1, [sp, #0]
     ldp     x2, x3, [sp, #16]
@@ -506,7 +520,11 @@ irq_handler:
     eret
 
 .Lprocess_irq_error:
-    b       .Lprocess_irq_error
+    /* current_process == NULL after handle_irq: the scheduler switched back
+     * to the kernel. Restore kernel_context so the kernel event loop resumes. */
+    adrp    x0, kernel_context
+    add     x0, x0, :lo12:kernel_context
+    b       .Lrestore_process
 
 fiq_handler:
     b       fiq_handler         /* FIQ not used, spin */

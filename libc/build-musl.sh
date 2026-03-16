@@ -23,13 +23,20 @@ BUILD_DIR="$(pwd)/build"
 INSTALL_PREFIX="$(pwd)/../sysroot"
 
 # Toolchain
-export CC="/opt/homebrew/opt/llvm/bin/clang"
-export AR="/opt/homebrew/opt/llvm/bin/llvm-ar"
-export RANLIB="/opt/homebrew/opt/llvm/bin/llvm-ranlib"
+LLVM_BIN="/opt/homebrew/opt/llvm/bin"
+export CC="${LLVM_BIN}/clang"
+export AR="${LLVM_BIN}/llvm-ar"
+export RANLIB="${LLVM_BIN}/llvm-ranlib"
 export CROSS_COMPILE="aarch64-linux-musl-"
 
+# Verify tools exist
+if [ ! -f "$CC" ]; then
+    echo "[ERROR] Clang not found at $CC"
+    exit 1
+fi
+
 # Target settings
-export CFLAGS="-target aarch64-linux-musl -O2 -g -mcpu=apple-m2"
+export CFLAGS="-target aarch64-linux-musl -O2 -g"
 export LDFLAGS="-target aarch64-linux-musl"
 
 echo "============================================"
